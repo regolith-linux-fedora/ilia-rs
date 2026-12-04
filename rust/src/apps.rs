@@ -90,6 +90,11 @@ type Watcher = Rc<dyn Fn(EntriesUpdate<'_>)>;
 /// The entries read so far, kept on the main thread, and who wants them.
 #[derive(Default)]
 struct Prefetch {
+    /// Counts the reads; deliveries of an earlier one are dropped.
+    generation: u64,
+    /// The desktop files as they were when this read started (see
+    /// [`refresh_entries`]).
+    fingerprint: Option<Vec<EntryStamp>>,
     started: bool,
     listed: bool,
     entries: Vec<Rc<DesktopEntry>>,
@@ -106,9 +111,13 @@ thread_local! {
 /// translates the entries' names and keywords as it reads them, so the
 /// locale must be set first.
 pub fn prefetch_apps() {
-    if PREFETCH.with(|prefetch| std::mem::replace(&mut prefetch.borrow_mut().started, true)) {
+    let generation = PREFETCH.with(|prefetch| {
+        let mut prefetch = prefetch.borrow_mut();
+        (!std::mem::replace(&mut prefetch.started, true)).then_some(prefetch.generation)
+    });
+    let Some(generation) = generation else {
         return;
-    }
+    };
     let deadline = Instant::now() + LIST_DEADLINE;
     // Create GIO's default VFS here, before the workers exist. Otherwise a
     // worker's first GFile (a desktop entry whose Icon= is an absolute path)
@@ -126,7 +135,7 @@ pub fn prefetch_apps() {
                 let mut delivery = Some(delivery);
                 glib::idle_add_full(glib::Priority::HIGH, move || {
                     if let Some(delivery) = delivery.take() {
-                        deliver(delivery);
+                        deliver(generation, delivery);
                     }
                     glib::ControlFlow::Break
                 });
@@ -136,7 +145,7 @@ pub fn prefetch_apps() {
         eprintln!("Cannot read the desktop files in the background: {error}");
         let files = entries::entry_files(&entries::application_dirs());
         let list = files.into_iter().filter_map(entries::load_entry);
-        deliver(Delivery::List(list.map(ReadEntry).collect()));
+        deliver(generation, Delivery::List(list.map(ReadEntry).collect()));
     }
 }
 
@@ -145,11 +154,83 @@ pub fn entries_requested() -> bool {
     PREFETCH.with(|prefetch| prefetch.borrow().started)
 }
 
-fn deliver(delivery: Delivery<ReadEntry>) {
+/// Forgets the desktop entries read so far, and who wanted them: the next
+/// [`prefetch_apps`] or [`watch_entries`] reads them again. A resident
+/// launcher calls it for every dialog, so that each one lists the entries
+/// as they are, like a new process would. A read still under way finishes
+/// unheard.
+pub fn forget_entries() {
+    PREFETCH.with(|prefetch| {
+        let mut prefetch = prefetch.borrow_mut();
+        let generation = prefetch.generation + 1;
+        *prefetch = Prefetch {
+            generation,
+            ..Prefetch::default()
+        };
+    });
+}
+
+/// One desktop file as found: its desktop id and path, and the identity,
+/// size and times of the file. Writing, replacing, adding, removing or
+/// renaming a desktop file changes the list of these.
+#[derive(Clone, Debug, PartialEq)]
+struct EntryStamp {
+    id: String,
+    path: std::path::PathBuf,
+    file: Option<(u64, u64, u64, i64, i64, i64, i64)>,
+}
+
+fn entry_stamps() -> Vec<EntryStamp> {
+    use std::os::unix::fs::MetadataExt;
+    entries::entry_files(&entries::application_dirs())
+        .into_iter()
+        .map(|file| {
+            let stamp = std::fs::metadata(&file.path).ok().map(|meta| {
+                (
+                    meta.dev(),
+                    meta.ino(),
+                    meta.size(),
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                    meta.ctime(),
+                    meta.ctime_nsec(),
+                )
+            });
+            EntryStamp {
+                id: file.id,
+                path: file.path,
+                file: stamp,
+            }
+        })
+        .collect()
+}
+
+/// Gets the desktop entries ready for a new dialog of a resident launcher,
+/// which a new process would read afresh: the entries read for an earlier
+/// dialog stay while no desktop file has been added, removed, renamed or
+/// written since that read started; otherwise they are forgotten and read
+/// again. Either way the earlier dialogs' watchers are dropped.
+pub fn refresh_entries() {
+    let stamps = entry_stamps();
+    let unchanged = PREFETCH.with(|prefetch| {
+        let mut prefetch = prefetch.borrow_mut();
+        prefetch.watchers.clear();
+        prefetch.started && prefetch.fingerprint.as_ref() == Some(&stamps)
+    });
+    if !unchanged {
+        forget_entries();
+        PREFETCH.with(|prefetch| prefetch.borrow_mut().fingerprint = Some(stamps));
+    }
+}
+
+fn deliver(generation: u64, delivery: Delivery<ReadEntry>) {
     // `Some(None)`: the list. `Some(Some(entry))`: an entry read after it.
     // `None`: nothing to tell yet.
     let news = PREFETCH.with(|prefetch| {
         let mut prefetch = prefetch.borrow_mut();
+        if prefetch.generation != generation {
+            return None;
+        }
         match delivery {
             Delivery::List(list) => {
                 let list = list.into_iter().map(|ReadEntry(entry)| Rc::new(entry));
@@ -234,6 +315,9 @@ pub struct ApplicationsPage {
     pending_enter: RefCell<Option<(String, Workspace)>>,
     // Decodes the icons of rows added after the list arrived.
     icon_loader: RefCell<Option<Rc<IconLoader>>>,
+    // The page's list is gone with its window: entries and icons that come
+    // later are not wanted (a resident launcher outlives the window).
+    closed: Cell<bool>,
     // The desktop ids this run's Ctrl+Delete hides appended to
     // `hidden-apps`, latest last, less those Ctrl+z has reversed.
     hides: RefCell<Vec<String>>,
@@ -293,7 +377,7 @@ impl ApplicationsPage {
         // The rows come once the desktop entries have been read (see
         // `finish_loading`); the window is built and shown in the meantime.
         let apps = Rc::new(AppList::new(Vec::new(), AppSettings::read(&settings)));
-        let filter = gtk::TreeModelFilter::new(&model, None);
+        let filter = crate::pages::filter_model(&model);
         let apps_for_filter = apps.clone();
         filter.set_visible_func(move |tree_model, iter| {
             is_row_listed(&apps_for_filter, tree_model, iter)
@@ -344,6 +428,7 @@ impl ApplicationsPage {
             apps_loaded: Cell::new(false),
             pending_enter: RefCell::default(),
             icon_loader: RefCell::default(),
+            closed: Cell::new(false),
             hides: RefCell::default(),
             quit,
             wm_name: wm_name.to_owned(),
@@ -359,12 +444,21 @@ impl ApplicationsPage {
         page.connect_program_path();
         page.follow_settings();
         page.set_selection();
+        let weak = Rc::downgrade(&page);
+        page.view.connect_destroy(move |_| {
+            if let Some(page) = weak.upgrade() {
+                page.closed.set(true);
+                if let Some(loader) = page.icon_loader.borrow_mut().take() {
+                    loader.stop();
+                }
+            }
+        });
 
         // The window is built and shown while the desktop files are still
         // being read.
         let weak = Rc::downgrade(&page);
         watch_entries(move |update| {
-            let Some(page) = weak.upgrade() else {
+            let Some(page) = weak.upgrade().filter(|page| !page.closed.get()) else {
                 return;
             };
             match update {
@@ -412,7 +506,7 @@ impl ApplicationsPage {
         if self.icon_size > 0 {
             let weak = Rc::downgrade(self);
             glib::idle_add_local_once(move || {
-                if let Some(page) = weak.upgrade() {
+                if let Some(page) = weak.upgrade().filter(|page| !page.closed.get()) {
                     let loader = IconLoader::start(&page.model, &page.filter, page.icon_size);
                     *page.icon_loader.borrow_mut() = loader;
                 }
@@ -1910,7 +2004,7 @@ impl AppListPage {
             texts.push(AppText::new(&desktop, MatchFields::ALL));
         }
         let rows = Rc::new(AppRows::new(texts, &settings));
-        let filter = gtk::TreeModelFilter::new(&model, None);
+        let filter = crate::pages::filter_model(&model);
         let rows_for_filter = rows.clone();
         filter.set_visible_func(move |tree_model, iter| {
             rows_for_filter.is_listed(index_value(tree_model, iter))
@@ -3720,6 +3814,8 @@ struct IconLoader {
     queue: RefCell<VecDeque<gtk::TreeIter>>,
     // Icons being decoded.
     loading: Cell<usize>,
+    // Ends the decoding under way once the page's window is gone.
+    cancellable: gio::Cancellable,
 }
 
 impl IconLoader {
@@ -3763,6 +3859,7 @@ impl IconLoader {
             icon_size,
             queue: RefCell::new(queue),
             loading: Cell::new(0),
+            cancellable: gio::Cancellable::new(),
         });
         for _ in 0..ICON_LOAD_PARALLELISM {
             loader.load_next();
@@ -3778,8 +3875,17 @@ impl IconLoader {
         }
     }
 
+    /// Drops the queued icons and cancels those being decoded.
+    fn stop(&self) {
+        self.queue.borrow_mut().clear();
+        self.cancellable.cancel();
+    }
+
     /// Starts decoding the next queued icon that the theme can find.
     fn load_next(self: &Rc<Self>) {
+        if self.cancellable.is_cancelled() {
+            return;
+        }
         loop {
             let Some(iter) = self.queue.borrow_mut().pop_front() else {
                 return;
@@ -3793,7 +3899,7 @@ impl IconLoader {
             };
             self.loading.set(self.loading.get() + 1);
             let loader = self.clone();
-            info.load_icon_async(None::<&gio::Cancellable>, move |result| {
+            info.load_icon_async(Some(&self.cancellable), move |result| {
                 match result {
                     // GtkTreeStore iterators persist across re-sorting and
                     // apps' rows are never removed.

@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gio::prelude::*;
 use gtk::gdk;
@@ -14,6 +15,7 @@ use crate::keybindings::KeybindingsPage;
 use crate::menu::MenuPage;
 use crate::notifications::RoficationPage;
 use crate::page_files::{PageFile, Rows};
+use crate::page_table;
 use crate::panels::{self, bluetooth::BluetoothPage, power::PowerPage, wifi::WifiPage};
 use crate::terminal::CommandPage;
 use crate::textlist::TextListPage;
@@ -119,16 +121,38 @@ pub const PAGES: &[Page] = &[
     Page { id: "power", name: "<u>P</u>ower", icon: "power-profile-balanced-symbolic", key: 'p', help: panels::power::HELP, bindings: &[("enter", "Switch to Profile")] },
 ];
 
-/// The pages that need i3 or sway, which are not offered under any other
-/// window manager.
-const WM_PAGE_IDS: &[&str] = &["keybindings", "windows"];
-
 impl Page {
     /// Whether the page works under the window manager `wm_name`: `i3`,
     /// `sway`, or `Unknown` for any other.
     pub fn available_under(&self, wm_name: &str) -> bool {
-        !WM_PAGE_IDS.contains(&self.id) || matches!(wm_name, "i3" | "sway")
+        page_table::available_under(self.id, wm_name)
     }
+}
+
+/// A filter over `model`. gtk-rs 0.18's `TreeModelFilter::new` takes a
+/// second reference to the filter GTK returns, so that filter, its rows and
+/// its child model are never freed: harmless while the process ends with
+/// its window, a leak of every list in a resident launcher.
+pub fn filter_model(model: &impl IsA<gtk::TreeModel>) -> gtk::TreeModelFilter {
+    use glib::translate::{FromGlibPtrFull, ToGlibPtr};
+    // SAFETY: gtk_tree_model_filter_new returns a new filter, transfer
+    // full; from_glib_full takes over exactly that reference.
+    unsafe {
+        gtk::TreeModel::from_glib_full(gtk::ffi::gtk_tree_model_filter_new(
+            model.as_ref().to_glib_none().0,
+            std::ptr::null_mut(),
+        ))
+        .unsafe_cast()
+    }
+}
+
+/// Calls `quit` once `microseconds` have passed, without blocking the main
+/// loop meanwhile: a newer call can take the window's place while a launch
+/// waits out the `post-launch-sleep` setting. A wait too long for a GLib
+/// timeout (a negative setting read as unsigned) waits as long as one can.
+pub fn quit_after(microseconds: u64, quit: Rc<dyn Fn()>) {
+    let milliseconds = (microseconds / 1000).min(u64::from(u32::MAX));
+    glib::timeout_add_local_once(Duration::from_millis(milliseconds), move || quit());
 }
 
 /// The keys that act on the highlighted row: Return and the keypad Enter.

@@ -23,7 +23,13 @@ row prints it (TextList) or runs it (Terminal), and the notification fixture
 carries rofication `timestamp` fields because the page lists the newest
 notification first. An Applications entry starts with its `%c`, `%i` and
 `%k` field codes filled in as literal arguments, in the entry's `Path`
-(upstream #168).
+(upstream #168). The X11 dialog asks the window manager for its workspaces
+before it shows, to centre itself on the focused output (upstream #193): the
+fake i3/sway answers with no workspace by default, and the cases that check
+the requests sent leave that one out. The dialog's window exists a moment
+before it is mapped, so the harness only takes mapped windows. The suite
+runs with the default `resident-mode` on, so later calls of a case may be
+served by a resident launcher.
 
 The suite records existing behavior, including `ilia version 0.19`, native
 little-endian i3 framing, the single-read IPC client, the fixed rofication

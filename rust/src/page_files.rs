@@ -6,9 +6,11 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use crate::page_table;
+
 /// The group holding every setting of a page file.
 const GROUP: &str = "Ilia Page";
-const SUFFIX: &[u8] = b".page";
+const SUFFIX: &[u8] = page_table::PAGE_FILE_SUFFIX;
 /// The icon of a page file without an `Icon` key.
 pub const DEFAULT_ICON: &str = "applications-other";
 
@@ -166,27 +168,11 @@ fn shows_in(only_show_in: &[String], not_show_in: &[String], manager: &str) -> b
     (only_show_in.is_empty() || listed(only_show_in)) && !listed(not_show_in)
 }
 
-/// The folders searched for page files, the personal one first.
-fn page_dirs() -> Vec<PathBuf> {
-    let blank = |value: &OsString| value.as_bytes().iter().all(u8::is_ascii_whitespace);
-    let config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|value| !blank(value))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| glib::home_dir().join(".config"));
-    let config_dirs = std::env::var_os("XDG_CONFIG_DIRS")
-        .filter(|value| !blank(value))
-        .unwrap_or_else(|| OsString::from("/etc/xdg"));
-    std::iter::once(config_home)
-        .chain(std::env::split_paths(&config_dirs).filter(|dir| !dir.as_os_str().is_empty()))
-        .map(|dir| dir.join("ilia").join("pages"))
-        .collect()
-}
-
 /// Reads every page file the configuration folders hold. Each problem is
 /// printed as one line on standard error; the usable pages are returned in
 /// byte-wise order of their file names.
 pub fn discover(reserved: &[&str]) -> Vec<PageFile> {
-    let (pages, warnings) = discover_in(&page_dirs(), reserved);
+    let (pages, warnings) = discover_in(&page_table::page_dirs(), reserved);
     for warning in warnings {
         eprintln!("{warning}");
     }
@@ -258,10 +244,7 @@ fn identity<'a>(file_name: &'a [u8], reserved: &[&str]) -> Result<&'a str, &'sta
     if stem.is_empty() {
         return Err("the page name before .page is empty");
     }
-    if !stem
-        .iter()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
+    if !page_table::is_page_name(stem) {
         return Err("page names may only hold ASCII letters, digits, '-' and '_'");
     }
     // Only ASCII is left.

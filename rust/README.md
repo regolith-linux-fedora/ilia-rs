@@ -21,7 +21,17 @@ which gtk-rs reads into a value GTK refuses, and a state-set hook on GTK's
 text-cell accessibles that reports an app's row whose open actions are all
 narrowed away as expandable and expanded), and the Xlib
 and XTEST calls in `x11.rs` that pass the desktop's keys on and read the
-display's resource database (libX11 and libXtst are linked).
+display's resource database (libX11 and libXtst are linked). Resident mode
+adds the system calls of its sockets and processes: `dlopen` of the dialog
+code in `main.rs`; descriptor passing and peer credentials in `channel.rs`;
+`dup2`, `fchdir`, `umask` and the environment of the call being shown in
+`resident.rs`; the hand-over of listening sockets between processes in
+`client.rs`, `remote.rs` and `lib.rs`; the X11 unmap and the Wayland
+connection hand-over in `slot.rs`; `poll`/`shutdown` in
+`retire_helper.rs`; and `pages::filter_model`, through which every list
+filter is made: gtk-rs 0.18's `TreeModelFilter::new` takes a second
+reference to the filter GTK returns, so no filter (nor its rows) was ever
+freed, which only a resident launcher, building list after list, notices.
 
 This is the complete port. All seven pages are real: Applications,
 Keybindings and Windows, and the Commands (terminal),
@@ -152,16 +162,41 @@ Module map:
   current window manager (i3, sway or other) can show. With `-a` each page
   keeps its own entry text: switching pages puts the left page's text away
   and brings back the new page's.
+- Resident mode (the `resident-mode` setting). `main.rs` is the `ilia`
+  command; with meson it links no GTK and loads the dialog code (`lib.rs`,
+  `ilia-gui.so`) only for calls the resident does not answer. GTK-free
+  modules it compiles in itself: `cli.rs` (help, version, argument
+  decoding), `page_table.rs` (page names, the window manager, page-file
+  folders), `client.rs` (which calls the resident answers, handing a call
+  over and waiting for its status), `channel.rs` (the per-session abstract
+  sockets, the request with its four descriptors, peer credentials,
+  `program_identity`) and `retire_helper.rs`. `remote.rs` starts a resident,
+  `resident.rs` is the resident: one dialog per request, built under the
+  caller's streams, directory, umask and environment, and nothing between
+  requests; it keeps the desktop entries it read (`apps::refresh_entries`)
+  while no desktop file changes. `slot.rs` keeps one window per session,
+  also across windows of
+  processes of their own, and passes a stopped holder over: on X11 it unmaps
+  the holder's window, on Wayland a helper (the `ilia` binary started again
+  as `ilia-window-retire`) holds a duplicate of the holder's compositor
+  connection and shuts it down on request.
 
 ## Meson cutover
 
 The meson build no longer declares the `vala` language and has no Vala
-target. `meson compile` runs `meson-build.sh`, which builds this crate with
-`cargo build --release --locked` (target directory inside the meson
-build tree) and exposes the binary as `build/src/ilia`. `meson install`
-installs the same payload as before: the `ilia` binary, the gschema XML (its
-compilation is skipped under `DESTDIR`), and the `data/local` and `doc`
-copies; no desktop or appdata file. The Vala unit-test target retired with the
+target. `meson compile` runs `meson-build.sh`, which builds this crate
+(target directory inside the meson build tree) and exposes the binary as
+`build/src/ilia`. It builds the dialog code (`src/lib.rs`) as a shared object,
+`build/src/ilia-gui.so`, and then the binary with `--cfg ilia_split`, which
+links no GTK library and loads that object only when a call needs the dialog
+code: a call that the session's resident instance answers starts without
+loading GTK. The binary looks for `ilia-gui.so` beside itself first, then
+where meson installs it (`$libdir/ilia`, passed to the crate as
+`ILIA_GUI_LIBRARY`). A plain `cargo build --release --locked` links the
+library into the binary instead. `meson install` installs the payload of the
+Vala build, the `ilia` binary, the gschema XML (its compilation is skipped
+under `DESTDIR`), and the `data/local` and `doc` copies, plus
+`ilia-gui.so`; no desktop or appdata file. The Vala unit-test target retired with the
 Vala sources (its `systemd_escape` and `compare_desktop_apps` vectors live on
 as crate unit tests); `meson test` runs a `-v` smoke test of the built binary.
 `debian/control` builds with `cargo` and `rustc` instead of `valac`.

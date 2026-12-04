@@ -127,8 +127,11 @@ class I3Server(UnixServer):
             )
             # Real i3/sway accepts command requests on the same IPC socket.  Some
             # test environments also provide i3-msg, so make that path deterministic.
+            # The X11 dialog asks for the workspaces to centre itself on
+            # the focused output; none focused leaves GTK's placement.
             defaults = {
                 RUN_COMMAND: [{"success": True}],
+                GET_WORKSPACES: [],
                 SUBSCRIBE: {"success": True},
                 GET_CONFIG: {"config": "", "included_configs": []},
                 GET_BINDING_STATE: {"name": "default"},

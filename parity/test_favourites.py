@@ -168,7 +168,9 @@ class SwitchRecorder(I3Server):
 
 def _requests(transcript):
     """The window manager requests that matter here: workspace lists and
-    commands, in order (key-binding queries left out)."""
+    commands, in order (key-binding queries left out, and the workspace
+    list the X11 dialog asks for before it shows, to centre itself on the
+    focused output)."""
     requests = []
     for line in transcript.read_text().splitlines():
         record = json.loads(line)
@@ -177,7 +179,7 @@ def _requests(transcript):
             requests.append(("workspaces", payload))
         elif record["message_type"] == RUN_COMMAND:
             requests.append(("command", payload, record["launched_before"]))
-    return requests
+    return requests[1:] if requests[:1] == [("workspaces", "")] else requests
 
 
 @pytest.mark.parametrize(

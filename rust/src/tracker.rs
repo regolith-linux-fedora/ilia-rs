@@ -13,7 +13,7 @@ use gtk::prelude::*;
 
 use crate::icons::load_icon_from_name;
 use crate::keybindings::navigate;
-use crate::pages::{is_enter_key, select_first_row, DialogPage};
+use crate::pages::{is_enter_key, quit_after, select_first_row, DialogPage};
 use crate::sparql::{Connection, Cursor};
 
 const ICON: u32 = 0;
@@ -449,7 +449,7 @@ fn string_value(
 }
 
 // Open the file with its default handler, then wait `post-launch-sleep`
-// microseconds and quit whether or not the launch worked.
+// microseconds (on the main loop) and quit whether or not the launch worked.
 fn execute_app(file: &str, post_launch_sleep: u64, quit: &Rc<dyn Fn()>) {
     // gio-rs folds the C `FALSE`-without-`GError` return into `Ok`, so only
     // the message-bearing failure line is reachable here.
@@ -458,8 +458,7 @@ fn execute_app(file: &str, post_launch_sleep: u64, quit: &Rc<dyn Fn()>) {
     {
         eprintln!("Error: execute_app failed: {}", error.message());
     }
-    glib::usleep(post_launch_sleep);
-    quit();
+    quit_after(post_launch_sleep, quit.clone());
 }
 
 #[cfg(test)]

@@ -1,6 +1,8 @@
 use std::cmp::Ordering;
 use std::io::{ErrorKind, Read, Write};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::ipc::{member, Json, JsonParser};
@@ -115,6 +117,51 @@ pub fn parse_notifications(payload: &[u8]) -> Result<Vec<NotificationDesc>, Stri
         .collect())
 }
 
+/// Ends a list read from another thread. A page that closes while the
+/// daemon has not answered yet stops its read: no thread stays blocked on
+/// the socket for a window that is gone.
+#[derive(Clone, Default)]
+pub struct ReadCanceller {
+    state: Arc<Mutex<CancelState>>,
+}
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: bool,
+    /// The connection the read waits on, once it is open.
+    socket: Option<UnixStream>,
+}
+
+impl ReadCanceller {
+    pub fn cancel(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.cancelled = true;
+        if let Some(socket) = state.socket.take() {
+            // Wakes a read blocked on it, which then sees the end of input.
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .cancelled
+    }
+
+    /// Lets `cancel` reach a read on `socket`; an error once cancelled.
+    fn watch(&self, socket: &UnixStream) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.cancelled {
+            return Err(CANCELLED.to_owned());
+        }
+        state.socket = Some(socket.try_clone().map_err(|error| io_message(&error))?);
+        Ok(())
+    }
+}
+
+const CANCELLED: &str = "reading notifications was cancelled";
+
 #[derive(Clone, Copy)]
 pub struct RoficationClient {
     socket_path: &'static str,
@@ -135,8 +182,14 @@ impl RoficationClient {
         Ok(socket)
     }
 
-    pub fn get_notifications(&self) -> Result<Vec<NotificationDesc>, String> {
+    /// The daemon's undecoded answer to `list`. Decoding, and reporting the
+    /// notifications that cannot be decoded, is left to the caller, so that
+    /// a read finished in another thread says nothing on its own.
+    pub fn read_list(&self, canceller: Option<&ReadCanceller>) -> Result<Vec<u8>, String> {
         let mut socket = self.open_socket()?;
+        if let Some(canceller) = canceller {
+            canceller.watch(&socket)?;
+        }
         socket
             .write_all(list_request())
             .map_err(|error| io_message(&error))?;
@@ -153,8 +206,10 @@ impl RoficationClient {
             }
         }
         drop(socket);
-
-        parse_notifications(&payload)
+        if canceller.is_some_and(ReadCanceller::is_cancelled) {
+            return Err(CANCELLED.to_owned());
+        }
+        Ok(payload)
     }
 
     pub fn delete_notification_by_id(&self, id: i64) -> Result<(), String> {
@@ -193,9 +248,38 @@ fn io_message(error: &std::io::Error) -> String {
 mod tests {
     use super::{
         delete_many_request, delete_request, io_message, list_request, newest_first,
-        parse_notifications,
+        parse_notifications, ReadCanceller, RoficationClient,
     };
     use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn a_cancelled_read_stops_waiting_on_a_silent_daemon() {
+        let dir = std::env::temp_dir().join(format!("ilia-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("daemon");
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let path: &'static str = Box::leak(path.to_str().unwrap().to_owned().into_boxed_str());
+        let canceller = ReadCanceller::default();
+        let reader = canceller.clone();
+        let started = std::time::Instant::now();
+        let read = std::thread::spawn(move || RoficationClient::new(path).read_list(Some(&reader)));
+        // The daemon accepts and stays silent.
+        let (_connection, _) = listener.accept().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        canceller.cancel();
+        let result = read.join().unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(
+            result,
+            Err("reading notifications was cancelled".to_owned())
+        );
+        // Cancelled before it connected, a read gives up at once.
+        assert!(RoficationClient::new(path)
+            .read_list(Some(&canceller))
+            .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn io_errors_read_like_gio() {

@@ -117,7 +117,7 @@ impl PanelList {
             String::static_type(),
             bool::static_type(),
         ]);
-        let filter = gtk::TreeModelFilter::new(&model, None);
+        let filter = crate::pages::filter_model(&model);
         let words: Rc<RefCell<Vec<String>>> = Rc::default();
         let prompt: Rc<RefCell<Option<String>>> = Rc::default();
         let (words_for_filter, prompt_for_filter) = (words.clone(), prompt.clone());

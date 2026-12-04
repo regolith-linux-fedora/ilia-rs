@@ -124,6 +124,9 @@ profile pages) in one commit.
 Then the open upstream pull request #179 (desktop-entry actions on the
 Applications page; it replaces #173) in one commit.
 
+Then the open upstream pull request #193 (one ilia kept ready in the
+background between calls) in one commit.
+
 ## Differences from upstream
 
 Compared with regolith-linux/ilia `main` at `b075ac2` (2026-11-09), merged
@@ -344,11 +347,47 @@ app; and, with #180, Ctrl+Enter starts the highlighted action on the next
 free workspace, an action's own row is never lifted with its pinned app,
 and Ctrl+f, Alt+Up and Alt+Down do nothing on an action's row.
 
+#193 one ilia kept ready in the background (see
+[Configuration](#configuration)): with `resident-mode` on, the default, a
+window that closes leaves one hidden ilia process per user and session,
+and later calls hand it their command line, environment, working
+directory, umask and standard streams over an abstract Unix socket, then
+exit with the status, output and errors a cold start would have given; `-h`
+and `-v` never involve it, and a missing `-t` stylesheet or an unknown page
+fails in the calling process, leaving a shown window alone. Every window is
+built anew: launch history, settings, the window manager's windows and
+bindings, notifications and the `-t` stylesheet are read for it, and so are
+the desktop entries whenever a desktop file was added, removed, renamed or
+written since they were last read, and programs it starts get the caller's environment and working
+directory. The X11 window is centred on the output i3 has focused, also for
+a cold start. A resident that has not taken a call within 0.75 s is passed
+over, and a request it reads later never shows; one that is killed while
+its window shows makes the caller exit with status 1. Turning the setting
+off ends an idle resident at once; the resident also ends with the window
+manager (it follows i3 across `restart`) or the display server, and when
+a call comes from another build of ilia (an upgrade). A session shows at
+most one ilia window, counting windows of processes of their own. The port
+differs from that pull request in a few places: the binary loads the dialog
+code, `ilia-gui.so` in `$libdir/ilia`, only for calls the resident does not
+answer (the Vala change loads `ilia-ui.so` the same way); besides `textlist`
+and `tracker`, the Wi-Fi, Bluetooth and power pages and the pages from
+files run in the calling process, whose services' watches and commands
+last as long as it does, and so does `-a` while page files exist; a call
+whose GTK scale, theme or modules, `XDG_CURRENT_DESKTOP` or bus addresses
+differ is declined too; a process showing its own window registers a bus
+name qualified by user and session (`org.regolith.launcher.u<uid>_s<hash>`)
+and claims the window through an abstract socket, so sessions sharing a bus
+leave each other's windows alone; a stopped resident or window holder is
+passed over even with its window up (on X11 its window is unmapped, on
+Wayland a helper process holding its compositor connection shuts that
+connection down); and an upgrade is told by the identity of the executable
+each call sends (the Vala change watches its program files).
+
 **Not yet ported** (open items):
 
 - Open upstream PRs that will likely land: #164 (notification actions).
-  #172, #174, #179 (which replaces #173), #180, #181, #184, #187, #188 and
-  #190 are already in the port (see above).
+  #172, #174, #179 (which replaces #173), #180, #181, #184, #187, #188,
+  #190 and #193 are already in the port (see above).
 
 **Dialog details brought in line with ilia** (port bugs, no upstream pull
 request): tab icons are flat buttons that switch the page; the Help page's
@@ -453,7 +492,8 @@ dpkg-buildpackage -b -us -uc
 builds `ilia_<version>_<arch>.deb` with the same payload as the Vala package
 (the binary, the GSettings schema, and the `data/local` and `doc` copies),
 plus the Calculator page's helper, `ilia-calculator`, in meson's
-`libexecdir` (`/usr/lib/<triplet>` with this debhelper compat level).
+`libexecdir` (`/usr/lib/<triplet>` with this debhelper compat level), and
+the dialog code the binary loads, `ilia-gui.so`, in `/usr/lib/<triplet>/ilia`.
 cargo needs network access during the build unless the crates were vendored
 as above (or `CARGO_HOME` already holds them and `CARGO_NET_OFFLINE=true` is
 set). `debian/control` lists only what the Rust build and binary use; the
@@ -721,8 +761,23 @@ Ilia supports the following configuration via gsettings under the namespace `org
 - favorite-apps: desktop ids of the applications pinned at the head of the
   Applications page, in their order. Ctrl+f adds or removes the highlighted
   app, Alt+Up and Alt+Down move it (default `[]`)
+- resident-mode: keep one ilia ready, hidden, after its window closes, so
+  that the next call in the same session shows its window without starting
+  GTK (default `true`). Turning it off ends that process at once if no
+  window is up, otherwise when the window closes, and every call runs on
+  its own again.
 
-Changes to these four keys apply while ilia runs.
+Changes to these keys apply while ilia runs.
+
+With `resident-mode` on, the first call of a session leaves a background
+`ilia` process behind, which later calls hand their request to; each call
+still waits for its window and exits with the status and output a fresh
+start would give. Calls answer only from the same user and session
+(`DISPLAY`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, `I3SOCK`, `SWAYSOCK`), and
+a call whose language, home, XDG folders, settings backend, GTK settings or
+bus addresses differ starts on its own while the background process ends.
+`ilia -p textlist`, `-p tracker`, `-p wifi`, `-p bluetooth`, `-p power`,
+pages from files, and `-a` while page files exist always run on their own.
 
 #### Example: Resetting screen width
 

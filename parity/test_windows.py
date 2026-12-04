@@ -28,8 +28,9 @@ def _finish_after_activation(app):
 def _assert_tree_request(server, transcript):
     records = [json.loads(line) for line in transcript.read_text().splitlines()]
     # Leave out the binding-state queries and event subscriptions with which
-    # ilia follows the window manager's own bindings (upstream #171).
-    requests = [record for record in records if record["message_type"] not in (2, 12)]
+    # ilia follows the window manager's own bindings (upstream #171), and the
+    # workspace query that centres the X11 dialog on the focused output.
+    requests = [record for record in records if record["message_type"] not in (1, 2, 12)]
     assert requests[0] == {
         "message_type": 4, "payload_hex": "",
     }

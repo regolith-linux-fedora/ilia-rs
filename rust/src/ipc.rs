@@ -353,6 +353,37 @@ pub fn wm_socket(wm_name: &str) -> Result<OsString, String> {
     )
 }
 
+/// A connection to the window manager's IPC socket, as the session's
+/// variables name it.
+pub fn connect(wm_name: &str) -> Result<UnixStream, String> {
+    UnixStream::connect(wm_socket(wm_name)?).map_err(|error| error.to_string())
+}
+
+/// A connection to the window manager's IPC socket on X11: the one the
+/// session's variables name, or else the one i3 announces on the root
+/// window, so a session run without `I3SOCK` still reaches i3.
+pub fn connect_x11(wm_name: &str) -> Result<UnixStream, String> {
+    connect(wm_name).or_else(|error| {
+        let socket = announced_i3_socket().ok_or(error)?;
+        UnixStream::connect(socket).map_err(|error| error.to_string())
+    })
+}
+
+/// The IPC socket i3 names in the `I3_SOCKET_PATH` property of the root
+/// window (what `i3 --get-socketpath` reads).
+pub fn announced_i3_socket() -> Option<PathBuf> {
+    let root = gtk::gdk::Screen::default()?.root_window()?;
+    let property = gtk::gdk::Atom::intern("I3_SOCKET_PATH");
+    ["UTF8_STRING", "STRING"].iter().find_map(|kind| {
+        let (_, _, mut data) =
+            gtk::gdk::property_get(&root, &property, &gtk::gdk::Atom::intern(kind), 0, 1024, 0)?;
+        while data.last() == Some(&0) {
+            data.pop();
+        }
+        (!data.is_empty()).then(|| PathBuf::from(OsString::from_vec(data)))
+    })
+}
+
 /// One connection to the window manager, for any number of requests in
 /// turn.
 pub struct Connection {
@@ -365,6 +396,12 @@ impl Connection {
     /// never answers is an error, not a hang.
     pub fn open(path: &OsStr, timeout: Duration) -> Result<Self, String> {
         let stream = UnixStream::connect(path).map_err(|error| error.to_string())?;
+        Self::with_stream(stream, timeout)
+    }
+
+    /// Uses a socket already connected to the window manager, as `open`
+    /// does.
+    pub fn with_stream(stream: UnixStream, timeout: Duration) -> Result<Self, String> {
         stream
             .set_read_timeout(Some(timeout))
             .map_err(|error| error.to_string())?;
@@ -1838,6 +1875,46 @@ impl TreeReply {
     }
 }
 
+/// A rectangle in the window manager's coordinates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// The area of the focused workspace: on the output that has the focus.
+/// The window manager of the X11 session is found as `connect_x11` does.
+pub fn focused_workspace_rect_x11(wm_name: &str) -> Result<Rect, String> {
+    let stream = connect_x11(wm_name)?;
+    let reply = Connection::with_stream(stream, REQUEST_TIMEOUT)?.request(GET_WORKSPACES, "")?;
+    focused_rect_from_reply(&reply)
+}
+
+fn focused_rect_from_reply(reply: &Json) -> Result<Rect, String> {
+    for workspace in reply.array()? {
+        let object = workspace.object()?;
+        if !member(object, "focused")?.bool()? {
+            continue;
+        }
+        let rect = member(object, "rect")?.object()?;
+        let number = |name: &str| -> Result<i32, String> {
+            member(rect, name)?
+                .integer_string()?
+                .parse()
+                .map_err(|_| format!("invalid workspace {name}"))
+        };
+        return Ok(Rect {
+            x: number("x")?,
+            y: number("y")?,
+            width: number("width")?,
+            height: number("height")?,
+        });
+    }
+    Err("No focused workspace".to_owned())
+}
+
 pub fn get_tree(wm_name: &str) -> Result<TreeReply, String> {
     TreeReply::from_json(&request(wm_name, GET_TREE, "")?)
 }
@@ -1876,6 +1953,31 @@ mod tests {
         message.extend_from_slice(&9u32.to_ne_bytes());
         message.extend_from_slice(payload);
         message
+    }
+
+    #[test]
+    fn the_focused_workspace_gives_the_output_area() {
+        use super::{focused_rect_from_reply, Rect};
+        let reply = JsonParser::new(
+            br#"[{"num":1,"name":"1","focused":false,"output":"fake-0","rect":{"x":0,"y":0,"width":1024,"height":768}},
+                {"num":2,"name":"2","focused":true,"output":"fake-1","rect":{"x":1024,"y":20,"width":1024,"height":748}}]"#,
+        )
+        .parse()
+        .unwrap();
+        assert_eq!(
+            focused_rect_from_reply(&reply),
+            Ok(Rect {
+                x: 1024,
+                y: 20,
+                width: 1024,
+                height: 748
+            })
+        );
+        let none =
+            JsonParser::new(br#"[{"focused":false,"rect":{"x":0,"y":0,"width":1,"height":1}}]"#)
+                .parse()
+                .unwrap();
+        assert!(focused_rect_from_reply(&none).is_err());
     }
 
     #[test]
