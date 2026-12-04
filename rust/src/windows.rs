@@ -50,7 +50,7 @@ impl WindowsPage {
         ]);
         // Subsequence matching uses the title too.
         let row_filter = RowFilter::new(&[FOLDED_TITLE], settings.boolean(FUZZY_MATCHING));
-        let filter = gtk::TreeModelFilter::new(&model, None);
+        let filter = crate::pages::filter_model(&model);
         let row_filter_for_filter = row_filter.clone();
         filter.set_visible_func(move |tree_model, iter| {
             row_filter_for_filter.row_match(tree_model, iter).is_some()

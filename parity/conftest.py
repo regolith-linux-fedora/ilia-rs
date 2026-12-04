@@ -162,8 +162,10 @@ class IliaProcess:
                 f"Ilia exited before creating a window: {self.proc.returncode}; "
                 f"stdout={stdout!r} stderr={stderr!r}"
             )
+        # Only mapped windows: the window exists (realized) a moment before
+        # it is shown, and an unmapped window cannot take the focus.
         result = subprocess.run(
-            ["/usr/bin/xdotool", "search", "--pid", str(self.proc.pid)],
+            ["/usr/bin/xdotool", "search", "--onlyvisible", "--pid", str(self.proc.pid)],
             env=self.env, text=True, capture_output=True,
         )
         if result.returncode == 0 and result.stdout:

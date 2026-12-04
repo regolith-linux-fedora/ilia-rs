@@ -1,4 +1,4 @@
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
@@ -135,7 +135,7 @@ impl KeybindingsPage {
         }
         let rows = bindings.unwrap_or_default();
         let model = rows_model(&rows, &row_filter);
-        let filter = gtk::TreeModelFilter::new(&model, None);
+        let filter = crate::pages::filter_model(&model);
         let row_filter_for_filter = row_filter.clone();
         filter.set_visible_func(move |tree_model, iter| {
             row_filter_for_filter.row_match(tree_model, iter).is_some()
@@ -296,18 +296,27 @@ pub struct PageBinding {
 type SessionRows = Rc<Vec<(String, Keybinding)>>;
 
 thread_local! {
-    /// The page's rows for this session, read once: the Keybindings page
-    /// and the menu pages' binding rows show the same.
-    static SESSION_ROWS: OnceCell<Result<SessionRows, String>> = const { OnceCell::new() };
+    /// The page's rows for this session, read once per dialog: the
+    /// Keybindings page and the menu pages' binding rows show the same.
+    static SESSION_ROWS: RefCell<Option<Result<SessionRows, String>>> =
+        const { RefCell::new(None) };
 }
 
 /// The documented bindings of the running window manager `wm_name`, each
 /// with the key text the page shows, in reading order.
 fn session_rows(wm_name: &str) -> Result<SessionRows, String> {
-    SESSION_ROWS.with(|rows| {
-        rows.get_or_init(|| ipc::get_config(wm_name).and_then(page_rows).map(Rc::new))
-            .clone()
-    })
+    if let Some(rows) = SESSION_ROWS.with(|rows| rows.borrow().clone()) {
+        return rows;
+    }
+    let rows = ipc::get_config(wm_name).and_then(page_rows).map(Rc::new);
+    SESSION_ROWS.with(|cached| *cached.borrow_mut() = Some(rows.clone()));
+    rows
+}
+
+/// Forgets the bindings read so far: the next dialog asks the window
+/// manager again. A resident launcher calls it for every dialog.
+pub fn forget_session_rows() {
+    SESSION_ROWS.with(|rows| rows.borrow_mut().take());
 }
 
 /// The page's model of `rows`, sorted as the page lists them before any

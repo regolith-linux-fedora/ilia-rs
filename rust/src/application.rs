@@ -11,6 +11,8 @@ use crate::apps;
 use crate::args::Args;
 use crate::dialog;
 use crate::menu;
+use crate::page_table;
+use crate::slot::WindowSlot;
 use crate::textlist;
 
 const DEFAULT_CSS: &str = r#"                .root_box {
@@ -39,8 +41,23 @@ const DEFAULT_CSS: &str = r#"                .root_box {
             "#;
 
 /// A D-Bus connection kept for as long as the application runs.
-type SharedConnection = Rc<RefCell<Option<gio::DBusConnection>>>;
+pub type SharedConnection = Rc<RefCell<Option<gio::DBusConnection>>>;
 
+const APPLICATION_ID: &str = "org.regolith.launcher";
+
+/// Shows the dialog in this process, which ends with it. Like the unchanged
+/// launcher, it first replaces the ilia process registered on the session
+/// bus, but only one of this user's session: the name it registers is the
+/// session's own (see `session_application_id`). Sessions sharing a bus
+/// thus never replace one another, however their first calls interleave:
+/// taking the name over is one atomic request to the bus, with no check of
+/// its owner beforehand that another session could overtake.
+///
+/// Within the session, the window slot decides which call shows its window
+/// (see `slot`): this call takes it before GTK starts, closing the window
+/// that is up, and a later call taking it before this window is up ends
+/// this process with status 0. The bus name follows the slot: a process
+/// that has the slot keeps running when a later process takes the name.
 pub fn run(args: Args) -> i32 {
     if opens_apps_page(&args) {
         // Start reading the desktop files now, on worker threads, so that it
@@ -54,13 +71,57 @@ pub fn run(args: Args) -> i32 {
         }
         apps::prefetch_apps();
     }
-    // A variable that is set but empty counts as unset.
-    let has_socket = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
-    let wm_name = detect_wm(has_socket("SWAYSOCK"), has_socket("I3SOCK"));
-    let app = gtk::Application::new(
-        Some("org.regolith.launcher"),
+    let env: Vec<_> = std::env::vars_os().collect();
+    let slot = WindowSlot::new(&env, Rc::new(|| {}));
+    if let Some(slot) = &slot {
+        slot.reserve();
+    }
+    run_with_flags(
+        args,
+        &session_application_id(crate::channel::current_uid(), &env),
         gio::ApplicationFlags::REPLACE | gio::ApplicationFlags::ALLOW_REPLACEMENT,
-    );
+        slot,
+    )
+}
+
+/// The name a process showing its own window registers on the session
+/// bus: the launcher's, qualified by the user and the session `env`
+/// belongs to (the same session variables that name its resident).
+fn session_application_id(uid: u32, env: &[(std::ffi::OsString, std::ffi::OsString)]) -> String {
+    format!(
+        "{APPLICATION_ID}.u{uid}_s{:016x}",
+        crate::channel::session_hash(env)
+    )
+}
+
+/// Runs a call that ends with an error before anything is shown without
+/// registering on the session bus, so a window that is up stays up.
+pub fn run_unregistered(args: Args) -> i32 {
+    run_with_flags(
+        args,
+        APPLICATION_ID,
+        gio::ApplicationFlags::NON_UNIQUE,
+        None,
+    )
+}
+
+/// Runs the dialog. `reserved` is the session's window slot when the call
+/// took it already; otherwise the slot is taken when the window is built.
+fn run_with_flags(
+    args: Args,
+    application_id: &str,
+    flags: gio::ApplicationFlags,
+    reserved: Option<Rc<WindowSlot>>,
+) -> i32 {
+    let wm_name = page_table::wm_name();
+    let app = gtk::Application::new(Some(application_id), flags);
+    if reserved.is_some()
+        && glib::subclass::signal::SignalId::lookup("name-lost", gio::Application::static_type())
+            .is_some()
+    {
+        // The slot replaces this process's window, not the bus name.
+        app.connect_local("name-lost", false, |_| Some(true.to_value()));
+    }
     let exit_status = Rc::new(Cell::new(0));
     let seat = Rc::new(RefCell::new(None::<gtk::gdk::Seat>));
     let status_for_activate = exit_status.clone();
@@ -69,27 +130,65 @@ pub fn run(args: Args) -> i32 {
     // subscription ends when the connection is freed, so the application
     // keeps it.
     let system_bus: SharedConnection = Rc::new(RefCell::new(None));
+    // The session's window slot while this process shows its window.
+    let slot = Rc::new(RefCell::new(reserved));
+    let slot_for_activate = slot.clone();
     app.connect_activate(move |app| {
         let is_wayland = is_wayland_display();
-        match dialog::build(app, &args, seat_for_activate.clone(), wm_name, is_wayland) {
+        let app_for_close = app.clone();
+        let on_close: Rc<dyn Fn()> = Rc::new(move || dialog::quit_application(&app_for_close));
+        match dialog::build(
+            app,
+            &args,
+            seat_for_activate.clone(),
+            wm_name,
+            is_wayland,
+            on_close.clone(),
+        ) {
             Ok(window) => {
-                if is_wayland {
-                    if !gtk_layer_shell::is_supported() {
-                        eprint!("The wayland compositor does not support the layer-shell protocol, aborting.");
-                        status_for_activate.set(1);
-                        app.quit();
-                        return;
-                    }
-                    window.init_layer_shell();
-                    window.set_layer(gtk_layer_shell::Layer::Overlay);
-                    window.set_keyboard_mode(gtk_layer_shell::KeyboardMode::Exclusive);
-                }
-                if !load_style(&window, &args) {
+                if !prepare_window(&window, is_wayland) {
                     status_for_activate.set(1);
                     app.quit();
                     return;
                 }
-                close_on_sleep_or_lock(app, &window, &seat_for_activate, &system_bus);
+                let Ok(provider) = style_provider(&args) else {
+                    status_for_activate.set(1);
+                    app.quit();
+                    return;
+                };
+                install_style(&window, provider.as_ref());
+                let (window_for_signal, seat_for_signal) =
+                    (window.clone(), seat_for_activate.clone());
+                let close: Rc<dyn Fn()> = Rc::new(move || {
+                    dialog::quit(&window_for_signal, &seat_for_signal, on_close.as_ref())
+                });
+                close_on_sleep_or_lock(
+                    app,
+                    &system_bus,
+                    close.clone(),
+                    Rc::new(|message: &str| eprintln!("{message}")),
+                );
+                // One window per session: a window of this session that is
+                // up closes first, and a later one closes this one.
+                let reserved = slot_for_activate.borrow().clone();
+                if let Some(reserved) = reserved {
+                    reserved.set_on_claimed(close);
+                    if !reserved.claim(&window) {
+                        window.close();
+                        app.quit();
+                        return;
+                    }
+                } else {
+                    let env: Vec<_> = std::env::vars_os().collect();
+                    if let Some(claimed) = WindowSlot::new(&env, close) {
+                        if !claimed.claim(&window) {
+                            window.close();
+                            app.quit();
+                            return;
+                        }
+                        *slot_for_activate.borrow_mut() = Some(claimed);
+                    }
+                }
                 window.show_all();
                 if !is_wayland {
                     match dialog::grab_inputs(&window) {
@@ -112,6 +211,9 @@ pub fn run(args: Args) -> i32 {
     app.connect_shutdown(move |_| {
         if let Some(seat) = seat_for_shutdown.borrow_mut().take() {
             seat.ungrab();
+        }
+        if let Some(slot) = slot.borrow_mut().take() {
+            slot.release();
         }
     });
     // A terminating signal closes the launcher like any other way out, so
@@ -191,7 +293,7 @@ extern "C" fn on_terminating_signal(signal: libc::c_int) {
 /// descriptor; `None` when they cannot be caught. A signal ignored, or
 /// handled by something loaded before the launcher (a profiler's SIGPROF,
 /// say), is left as it is.
-fn catch_terminating_signals() -> Option<RawFd> {
+pub fn catch_terminating_signals() -> Option<RawFd> {
     let mut fds = [-1; 2];
     // SAFETY: `fds` is a live array of the two descriptors pipe2 fills in.
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
@@ -221,7 +323,7 @@ fn catch_terminating_signals() -> Option<RawFd> {
 }
 
 /// The first caught signal not yet read, if any.
-fn pending_signal() -> Option<i32> {
+pub fn pending_signal() -> Option<i32> {
     let signals = SIGNAL_PIPE.load(Ordering::Relaxed);
     if signals < 0 {
         return None;
@@ -230,7 +332,7 @@ fn pending_signal() -> Option<i32> {
 }
 
 /// The first signal waiting on the descriptor `fd`, reading all of them.
-fn read_signal(fd: RawFd) -> Option<i32> {
+pub fn read_signal(fd: RawFd) -> Option<i32> {
     let mut first = None;
     let mut buffer = [0u8; 16];
     loop {
@@ -246,7 +348,7 @@ fn read_signal(fd: RawFd) -> Option<i32> {
 }
 
 /// Ends the launcher as `signal` would have ended it, without a core dump.
-fn end_by_signal(signal: i32) {
+pub fn end_by_signal(signal: i32) {
     // SAFETY: setrlimit reads the live structure passed; restoring the
     // default action and raising a signal touch no memory of this process.
     unsafe {
@@ -262,7 +364,7 @@ fn end_by_signal(signal: i32) {
 
 /// Whether the dialog shows the Applications page: always with `-a`, and
 /// with `-p apps` or no `-p` at all.
-fn opens_apps_page(args: &Args) -> bool {
+pub fn opens_apps_page(args: &Args) -> bool {
     args.has("-a")
         || args
             .value("-p")
@@ -270,27 +372,41 @@ fn opens_apps_page(args: &Args) -> bool {
             .eq_ignore_ascii_case("apps")
 }
 
+/// Makes a built dialog a layer surface on Wayland. False, after saying
+/// why, when the compositor cannot show one.
+pub fn prepare_window(window: &gtk::Window, is_wayland: bool) -> bool {
+    if is_wayland {
+        if !gtk_layer_shell::is_supported() {
+            eprint!("The wayland compositor does not support the layer-shell protocol, aborting.");
+            return false;
+        }
+        window.init_layer_shell();
+        window.set_layer(gtk_layer_shell::Layer::Overlay);
+        window.set_keyboard_mode(gtk_layer_shell::KeyboardMode::Exclusive);
+    }
+    true
+}
+
 /// Closes the dialog when the system is about to suspend or the screen gets
 /// locked. On X11 ilia grabs the keyboard and pointer, and while it does the
-/// screen locker cannot lock.
-fn close_on_sleep_or_lock(
+/// screen locker cannot lock. `report` receives the message saying why
+/// suspends cannot be watched, if that is so.
+pub fn close_on_sleep_or_lock(
     app: &gtk::Application,
-    window: &gtk::Window,
-    seat: &dialog::SharedSeat,
     system_bus: &SharedConnection,
+    close: Rc<dyn Fn()>,
+    report: Rc<dyn Fn(&str)>,
 ) {
-    let (app_for_signal, window, seat) = (app.clone(), window.clone(), seat.clone());
-    let on_signal = move |_: &gio::DBusConnection,
-                          _: &str,
-                          _: &str,
-                          interface: &str,
-                          signal: &str,
-                          parameters: &glib::Variant| {
-        if is_sleep_or_lock_signal(interface, signal, parameters) {
-            dialog::quit(&window, &app_for_signal, &seat);
+    close_on_lock(app, close.clone());
+    close_on_sleep(system_bus, close, move |result| {
+        if let Err(message) = result {
+            report(&message);
         }
-    };
+    });
+}
 
+/// Calls `close` when the session's screensaver locks the screen.
+pub fn close_on_lock(app: &gtk::Application, close: Rc<dyn Fn()>) {
     if let Some(session_bus) = app.dbus_connection() {
         session_bus.signal_subscribe(
             Some("org.gnome.ScreenSaver"),
@@ -299,30 +415,59 @@ fn close_on_sleep_or_lock(
             Some("/org/gnome/ScreenSaver"),
             None,
             gio::DBusSignalFlags::NONE,
-            on_signal.clone(),
+            sleep_or_lock_handler(close),
         );
     }
+}
 
+/// Connects to the system bus and calls `close` on logind's
+/// `PrepareForSleep(true)`. The connection is kept in `system_bus`, whose
+/// subscription lasts as long as it. `done` gets `Ok` once subscribed, or
+/// the message a failed connection makes ilia print. Each call tries
+/// again, so a bus that was missing can be picked up later.
+pub fn close_on_sleep(
+    system_bus: &SharedConnection,
+    close: Rc<dyn Fn()>,
+    done: impl FnOnce(Result<(), String>) + 'static,
+) {
     let system_bus = system_bus.clone();
     gio::bus_get(
         gio::BusType::System,
         None::<&gio::Cancellable>,
         move |result| match result {
             Ok(bus) => {
-                bus.signal_subscribe(
-                    Some("org.freedesktop.login1"),
-                    Some("org.freedesktop.login1.Manager"),
-                    Some("PrepareForSleep"),
-                    Some("/org/freedesktop/login1"),
-                    None,
-                    gio::DBusSignalFlags::NONE,
-                    on_signal,
-                );
-                system_bus.replace(Some(bus));
+                // Already watching through an earlier connection attempt.
+                if system_bus.borrow().is_none() {
+                    bus.signal_subscribe(
+                        Some("org.freedesktop.login1"),
+                        Some("org.freedesktop.login1.Manager"),
+                        Some("PrepareForSleep"),
+                        Some("/org/freedesktop/login1"),
+                        None,
+                        gio::DBusSignalFlags::NONE,
+                        sleep_or_lock_handler(close),
+                    );
+                    system_bus.replace(Some(bus));
+                }
+                done(Ok(()));
             }
-            Err(error) => eprintln!("Cannot watch for suspend: {}", error.message()),
+            Err(error) => done(Err(format!(
+                "Cannot watch for suspend: {}",
+                error.message()
+            ))),
         },
     );
+}
+
+/// A signal handler calling `close` for a suspend or a screen lock.
+fn sleep_or_lock_handler(
+    close: Rc<dyn Fn()>,
+) -> impl Fn(&gio::DBusConnection, &str, &str, &str, &str, &glib::Variant) + Clone + 'static {
+    move |_, _, _, interface, signal, parameters| {
+        if is_sleep_or_lock_signal(interface, signal, parameters) {
+            close();
+        }
+    }
 }
 
 /// True for the D-Bus signals that announce a suspend or a screen lock:
@@ -340,22 +485,14 @@ fn is_sleep_or_lock_signal(interface: &str, signal: &str, parameters: &glib::Var
 /// Whether GDK connected to a Wayland compositor. Asking GDK rather than the
 /// environment also covers sessions without `XDG_SESSION_TYPE` (sway started
 /// from a TTY) and `GDK_BACKEND=x11`.
-fn is_wayland_display() -> bool {
+pub fn is_wayland_display() -> bool {
     gtk::gdk::Display::default()
         .is_some_and(|display| display.type_().name() == "GdkWaylandDisplay")
 }
 
-fn detect_wm(has_sway_socket: bool, has_i3_socket: bool) -> &'static str {
-    if has_sway_socket {
-        "sway"
-    } else if has_i3_socket {
-        "i3"
-    } else {
-        "Unknown"
-    }
-}
-
-fn load_style(window: &gtk::Window, args: &Args) -> bool {
+/// The style the call asks for: the `-t` stylesheet, none with `-n`, or the
+/// built-in style. `Err` after reporting a missing stylesheet.
+pub fn style_provider(args: &Args) -> Result<Option<gtk::CssProvider>, ()> {
     let mut provider = gtk::CssProvider::new();
     if let Some(path) = args.value("-t") {
         // Resolve through GFile like the reference: a relative path is
@@ -367,7 +504,7 @@ fn load_style(window: &gtk::Window, args: &Args) -> bool {
             .unwrap_or_else(|| path.to_owned());
         if !file.query_exists(None::<&gio::Cancellable>) {
             eprintln!("File '{shown}' does not exist.");
-            return false;
+            return Err(());
         }
         if let Err(error) = provider.load_from_file(&file) {
             // A bad rule must not keep the launcher from opening: say what
@@ -378,29 +515,68 @@ fn load_style(window: &gtk::Window, args: &Args) -> bool {
             );
             provider = gtk::CssProvider::new();
             if provider.load_from_data(DEFAULT_CSS.as_bytes()).is_err() {
-                return false;
+                return Err(());
             }
         }
     } else if args.has("-n") {
-        return true;
+        return Ok(None);
     } else if provider.load_from_data(DEFAULT_CSS.as_bytes()).is_err() {
-        return false;
+        return Err(());
     }
-    if let Some(screen) = gtk::prelude::WidgetExt::screen(window) {
+    Ok(Some(provider))
+}
+
+/// Applies a style to the dialog's screen.
+pub fn install_style(window: &gtk::Window, provider: Option<&gtk::CssProvider>) {
+    if let (Some(provider), Some(screen)) = (provider, gtk::prelude::WidgetExt::screen(window)) {
         gtk::StyleContext::add_provider_for_screen(
             &screen,
-            &provider,
+            provider,
             gtk::STYLE_PROVIDER_PRIORITY_USER,
         );
     }
-    true
+}
+
+/// Takes a style applied with [`install_style`] off the dialog's screen.
+pub fn remove_style(window: &gtk::Window, provider: Option<&gtk::CssProvider>) {
+    if let (Some(provider), Some(screen)) = (provider, gtk::prelude::WidgetExt::screen(window)) {
+        gtk::StyleContext::remove_provider_for_screen(&screen, provider);
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{detect_wm, is_sleep_or_lock_signal, opens_apps_page};
+    use super::{is_sleep_or_lock_signal, opens_apps_page, session_application_id};
     use crate::args::Args;
     use glib::prelude::ToVariant;
+    use std::ffi::OsString;
+
+    #[test]
+    fn standalone_windows_register_their_own_sessions_name() {
+        let env = |pairs: &[(&str, &str)]| -> Vec<(OsString, OsString)> {
+            pairs
+                .iter()
+                .map(|(key, value)| (OsString::from(key), OsString::from(value)))
+                .collect()
+        };
+        let x11 = env(&[("DISPLAY", ":1"), ("I3SOCK", "/run/i3"), ("LANG", "C")]);
+        let id = session_application_id(1000, &x11);
+        assert!(gio::Application::id_is_valid(&id), "{id}");
+        assert!(id.starts_with("org.regolith.launcher.u1000_s"), "{id}");
+        // Only the session variables count.
+        let relocalized = env(&[("LANG", "de_DE"), ("I3SOCK", "/run/i3"), ("DISPLAY", ":1")]);
+        assert_eq!(session_application_id(1000, &relocalized), id);
+        // Another session on the same bus, or another user, gets another name.
+        let sway = env(&[("WAYLAND_DISPLAY", "wayland-1"), ("SWAYSOCK", "/run/sway")]);
+        assert_ne!(session_application_id(1000, &sway), id);
+        assert_ne!(session_application_id(1001, &x11), id);
+        let empty_socket = env(&[("DISPLAY", ":1"), ("I3SOCK", ""), ("LANG", "C")]);
+        let unset_socket = env(&[("DISPLAY", ":1"), ("LANG", "C")]);
+        assert_ne!(
+            session_application_id(1000, &empty_socket),
+            session_application_id(1000, &unset_socket)
+        );
+    }
 
     #[test]
     fn desktop_files_are_read_early_only_for_the_applications_page() {
@@ -451,12 +627,5 @@ mod tests {
             "PrepareForSleep",
             &true.to_variant()
         ));
-    }
-
-    #[test]
-    fn wm_detection_prefers_sway_then_i3() {
-        assert_eq!(detect_wm(true, true), "sway");
-        assert_eq!(detect_wm(false, true), "i3");
-        assert_eq!(detect_wm(false, false), "Unknown");
     }
 }

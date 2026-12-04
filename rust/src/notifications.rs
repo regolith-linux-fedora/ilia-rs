@@ -1,6 +1,6 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use gio::prelude::*;
 use gtk::gdk;
@@ -10,8 +10,11 @@ use gtk::prelude::*;
 use crate::filter::matches_all_words;
 use crate::icons::{load_icon_from_info, load_icon_from_name};
 use crate::keybindings::navigate;
-use crate::pages::{select_first_row, DialogPage};
-use crate::rofication::{newest_first, NotificationDesc, RoficationClient, SOCKET_PATH};
+use crate::pages::{quit_after, select_first_row, DialogPage};
+use crate::rofication::{
+    newest_first, parse_notifications, NotificationDesc, ReadCanceller, RoficationClient,
+    SOCKET_PATH,
+};
 
 const ICON: u32 = 0;
 const APP: u32 = 1;
@@ -33,6 +36,27 @@ struct Inner {
     icon_size: i32,
     post_launch_sleep: u64,
     quit: Rc<dyn Fn()>,
+    /// The list read in progress, if any.
+    load: RefCell<Option<Load>>,
+    /// Counts the reads started, so a read that a newer one replaced can
+    /// tell its answer is stale.
+    loads: Cell<u64>,
+}
+
+/// A list read running off the main thread: the opening read, or the one
+/// that follows a deletion.
+struct Load {
+    canceller: ReadCanceller,
+    task: glib::JoinHandle<()>,
+}
+
+/// What a failed read does: the opening read says why the list is empty;
+/// the one after a deletion fails silently, as the Vala reload does, and
+/// keeps the rows it has.
+#[derive(Clone, Copy, PartialEq)]
+enum LoadKind {
+    Initial,
+    Reload,
 }
 
 impl RoficationPage {
@@ -45,7 +69,7 @@ impl RoficationPage {
             String::static_type(),
             gio::DesktopAppInfo::static_type(),
         ]);
-        let filter = gtk::TreeModelFilter::new(&model, None);
+        let filter = crate::pages::filter_model(&model);
         filter.set_visible_func(move |tree_model, iter| {
             matches_query(
                 entry.text().as_str(),
@@ -110,19 +134,72 @@ impl RoficationPage {
                 icon_size,
                 post_launch_sleep,
                 quit,
+                load: RefCell::new(None),
+                loads: Cell::new(0),
             }),
         }
     }
 }
 
 impl Inner {
-    // The fetch blocks the calling thread until the daemon closes the
-    // connection or the socket times out; rows are only replaced once the
-    // fetch succeeded.
-    fn load_notifications(&self) -> Result<(), String> {
-        let notifications = self.client.get_notifications()?;
-        self.show_notifications(notifications);
-        Ok(())
+    /// Whether the page's window is up. A resident launcher outlives the
+    /// window: once it is closed, its widgets are destroyed and the
+    /// standard streams in effect belong to the next call, so nothing that
+    /// finishes later may touch either.
+    fn is_shown(&self) -> bool {
+        self.root
+            .toplevel()
+            .is_some_and(|window| window.is_toplevel() && window.is_visible())
+    }
+
+    /// Reads the list off the main thread, so the window keeps taking keys,
+    /// and can be replaced, however slowly the daemon answers. Rows are only
+    /// replaced once the read succeeded, and the selection is set again
+    /// whatever the outcome. A newer read, or closing the page, ends this
+    /// one: its answer is never looked at.
+    fn start_load(self: &Rc<Self>, kind: LoadKind) {
+        self.cancel_load();
+        let generation = self.loads.get() + 1;
+        self.loads.set(generation);
+        let canceller = ReadCanceller::default();
+        let reader = canceller.clone();
+        let client = self.client;
+        let inner = self.clone();
+        let task = glib::MainContext::default().spawn_local(async move {
+            let result = gio::spawn_blocking(move || client.read_list(Some(&reader)))
+                .await
+                .unwrap_or_else(|_| Err("reading notifications panicked".to_owned()));
+            if inner.loads.get() != generation {
+                return;
+            }
+            inner.load.take();
+            // The answer of a closed page is dropped unread and unreported:
+            // it would land in a later call's window and standard error.
+            if !inner.is_shown() {
+                return;
+            }
+            match result.and_then(|payload| parse_notifications(&payload)) {
+                Ok(notifications) => inner.show_notifications(notifications),
+                Err(error) if kind == LoadKind::Initial => {
+                    eprintln!("Error: load_notifications failed: {error}");
+                    inner.show_load_error(&error);
+                    return;
+                }
+                Err(_) => {}
+            }
+            inner.set_selection();
+        });
+        *self.load.borrow_mut() = Some(Load { canceller, task });
+    }
+
+    /// Ends the read in progress, waking its thread if it waits on the
+    /// daemon, and drops the task with everything it holds.
+    fn cancel_load(&self) {
+        let load = self.load.take();
+        if let Some(load) = load {
+            load.canceller.cancel();
+            load.task.abort();
+        }
     }
 
     fn show_notifications(&self, mut notifications: Vec<NotificationDesc>) {
@@ -190,22 +267,19 @@ impl Inner {
         (id > -1).then_some(id)
     }
 
-    fn delete_selected_notification(&self) {
+    fn delete_selected_notification(self: &Rc<Self>) {
         let Some(id) = self.selected_notification_id() else {
             return;
         };
         match self.client.delete_notification_by_id(i64::from(id)) {
-            Ok(()) => {
-                // The Vala reload is an unobserved async call, so its
-                // failure is silently dropped.
-                let _ = self.load_notifications();
-                self.set_selection();
-            }
+            // The Vala reload is an unobserved async call, so its failure
+            // is silently dropped.
+            Ok(()) => self.start_load(LoadKind::Reload),
             Err(error) => eprintln!("Error: delete_selected_notification failed: {error}"),
         }
     }
 
-    fn delete_all_notifications(&self) {
+    fn delete_all_notifications(self: &Rc<Self>) {
         // Vala starts from a 10-element null array and appends the visible
         // ids, so the non-empty guard below always holds.
         let mut ids: Vec<Option<String>> = vec![None; 10];
@@ -224,8 +298,7 @@ impl Inner {
                 return;
             }
         }
-        let _ = self.load_notifications();
-        self.set_selection();
+        self.start_load(LoadKind::Reload);
     }
 }
 
@@ -233,21 +306,12 @@ impl DialogPage for RoficationPage {
     fn initialize(&self) {
         // Read the list off the main thread, so the window appears and takes
         // keys even while a daemon that accepted the connection is silent.
-        let inner = self.inner.clone();
-        let client = inner.client;
-        glib::MainContext::default().spawn_local(async move {
-            let result = gio::spawn_blocking(move || client.get_notifications())
-                .await
-                .unwrap_or_else(|_| Err("reading notifications panicked".to_owned()));
-            match result {
-                Ok(notifications) => {
-                    inner.show_notifications(notifications);
-                    inner.set_selection();
-                }
-                Err(error) => {
-                    eprintln!("Error: load_notifications failed: {error}");
-                    inner.show_load_error(&error);
-                }
+        self.inner.start_load(LoadKind::Initial);
+        // Closing the page ends the read it still waits on.
+        let inner = Rc::downgrade(&self.inner);
+        self.inner.view.connect_destroy(move |_| {
+            if let Some(inner) = Weak::upgrade(&inner) {
+                inner.cancel_load();
             }
         });
     }
@@ -402,10 +466,7 @@ fn execute_app_from_selection(
         None => Ok(()),
     };
     match result {
-        Ok(()) => {
-            glib::usleep(post_launch_sleep);
-            quit();
-        }
+        Ok(()) => quit_after(post_launch_sleep, quit.clone()),
         Err(error) => eprintln!("{}", error.message()),
     }
 }

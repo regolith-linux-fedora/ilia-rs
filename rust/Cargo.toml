@@ -3,9 +3,19 @@ name = "ilia"
 version = "0.19.0"
 edition = "2021"
 
+# The dialog code: an rlib for `cargo build` and the crate's tests, and a
+# shared object that the meson build installs beside the binary's private
+# files and the binary loads when a call needs it (see meson-build.sh and
+# src/main.rs).
+[lib]
+crate-type = ["rlib", "cdylib"]
+
 [dependencies]
 gio = "=0.18.4"
 glib = "=0.18.5"
 gtk = "=0.18.2"
 gtk-layer-shell = { version = "=0.8.2", features = ["v0_6"] }
 libc = "=0.2.190"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ilia_split)"] }

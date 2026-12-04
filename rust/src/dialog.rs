@@ -13,22 +13,13 @@ use crate::clipboard_keeper;
 use crate::help::{self, HelpPage};
 use crate::input_sources::InputSourceSwitcher;
 use crate::page_files::{self, PageFile};
+use crate::page_table::ALL_PAGE_IDS;
 use crate::pages::{create, create_from_file, find, is_enter_key, DialogPage, Page, PAGES};
 use crate::wm_bindings::{LOCK_MASK, REAL_MODIFIERS, SHIFT_MASK};
 use crate::wm_keys::{self, X11KeyForwarder};
 
 const MIN_WINDOW_WIDTH: i32 = 160;
 const MIN_WINDOW_HEIGHT: i32 = 100;
-
-const ALL_PAGE_IDS: &[&str] = &[
-    "apps",
-    "terminal",
-    "notifications",
-    "keybindings",
-    "windows",
-    "tracker",
-    "calculator",
-];
 
 pub type SharedSeat = Rc<RefCell<Option<gdk::Seat>>>;
 
@@ -85,12 +76,15 @@ fn shortcut_letters(specs: &[PageSpec], all: bool) -> Vec<Option<char>> {
         .collect()
 }
 
+/// Builds the dialog for a command line. `on_close` runs whenever the
+/// dialog closes itself: Escape, focus loss, a launch or a selection.
 pub fn build(
     app: &gtk::Application,
     args: &Args,
     seat: SharedSeat,
     wm_name: &str,
     is_wayland: bool,
+    on_close: Rc<dyn Fn()>,
 ) -> Result<gtk::Window, ()> {
     // `-p <page>/<entry id>[/<entry id>...]` opens a menu page at a submenu.
     let asked = args.value("-p").unwrap_or("Apps");
@@ -154,6 +148,9 @@ pub fn build(
     } else {
         window.set_default_size(width, height);
     }
+    if !is_wayland {
+        center_on_focused_output(&window, wm_name, (width, height));
+    }
 
     let grid = gtk::Grid::new();
     grid.style_context().add_class("root_box");
@@ -204,11 +201,11 @@ pub fn build(
         vec![focus.unwrap_or(PageSpec::Builtin(&PAGES[0]))]
     };
     let letters = shortcut_letters(&page_specs, all);
-    let app_for_pages = app.clone();
     let window_for_pages = window.clone();
+    let close_for_pages = on_close.clone();
     let seat_for_pages = seat.clone();
     let page_quit: Rc<dyn Fn()> =
-        Rc::new(move || quit(&window_for_pages, &app_for_pages, &seat_for_pages));
+        Rc::new(move || quit(&window_for_pages, &seat_for_pages, close_for_pages.as_ref()));
     let mut pages: Vec<Rc<dyn DialogPage>> = page_specs
         .iter()
         .zip(&letters)
@@ -429,7 +426,7 @@ pub fn build(
         wm_keys::watch_sway_bindings(page_quit.clone());
     }
 
-    let app_for_key = app.clone();
+    let close_for_key = on_close.clone();
     let window_for_key = window.clone();
     let seat_for_key = seat.clone();
     let notebook_for_key = notebook.clone();
@@ -459,7 +456,7 @@ pub fn build(
                     .as_ref()
                     .is_some_and(|forwarder| forwarder.key_pressed(event))
                 {
-                    quit(&window_for_key, &app_for_key, &seat_for_key);
+                    quit(&window_for_key, &seat_for_key, close_for_key.as_ref());
                 }
                 return glib::Propagation::Stop;
             }
@@ -552,7 +549,7 @@ pub fn build(
                 | gdk::keys::constants::AudioMute
                 | gdk::keys::constants::Print
         ) {
-            quit(&window_for_key, &app_for_key, &seat_for_key);
+            quit(&window_for_key, &seat_for_key, close_for_key.as_ref());
             return glib::Propagation::Stop;
         }
         // Left and Right walk the tabs. A page that edits its text with them
@@ -608,7 +605,7 @@ pub fn build(
         entry_for_key.grab_focus_without_selecting();
         glib::Propagation::Proceed
     });
-    let app_for_release = app.clone();
+    let close_for_release = on_close.clone();
     let window_for_release = window.clone();
     let seat_for_release = seat.clone();
     window.connect_key_release_event(move |_, event| {
@@ -619,11 +616,15 @@ pub fn build(
             return glib::Propagation::Stop;
         }
         if exit_on_super_release.get() && is_super_key(&event.keyval()) {
-            quit(&window_for_release, &app_for_release, &seat_for_release);
+            quit(
+                &window_for_release,
+                &seat_for_release,
+                close_for_release.as_ref(),
+            );
         }
         glib::Propagation::Proceed
     });
-    let app_for_focus = app.clone();
+    let close_for_focus = on_close.clone();
     let window_for_focus = window.clone();
     let seat_for_focus = seat.clone();
     let pages_for_focus = pages.clone();
@@ -641,10 +642,10 @@ pub fn build(
         if pages_for_focus[active_for_focus.get()].is_launching() {
             return glib::Propagation::Proceed;
         }
-        quit(&window_for_focus, &app_for_focus, &seat_for_focus);
+        quit(&window_for_focus, &seat_for_focus, close_for_focus.as_ref());
         glib::Propagation::Proceed
     });
-    let app_for_click = app.clone();
+    let close_for_click = on_close.clone();
     let window_for_click = window.clone();
     let seat_for_click = seat.clone();
     window.add_events(gdk::EventMask::BUTTON_PRESS_MASK);
@@ -653,7 +654,7 @@ pub fn build(
         let (width, height) = window.size();
         let outside = x < 0.0 || y < 0.0 || x > f64::from(width) || y > f64::from(height);
         if outside {
-            quit(&window_for_click, &app_for_click, &seat_for_click);
+            quit(&window_for_click, &seat_for_click, close_for_click.as_ref());
         }
         if outside {
             glib::Propagation::Proceed
@@ -775,17 +776,55 @@ fn release_input(window: &gtk::Window, seat: &SharedSeat) {
     WidgetExt::display(window).sync();
 }
 
-pub fn quit(window: &gtk::Window, app: &gtk::Application, seat: &SharedSeat) {
+/// Releases the input grab and closes the dialog, then runs `on_close`.
+pub fn quit(window: &gtk::Window, seat: &SharedSeat, on_close: &dyn Fn()) {
     if let Some(seat) = seat.borrow_mut().take() {
         seat.ungrab();
     }
     window.hide();
     window.close();
-    // A path copied from the Applications page, or a confirmed calculator
-    // answer, stays pasteable.
+    on_close();
+}
+
+/// Ends a process that showed its own dialog once that dialog closed. A
+/// path copied from the Applications page, or a confirmed calculator
+/// answer, stays pasteable: the process may run on to serve it.
+pub fn quit_application(app: &gtk::Application) {
     if !clipboard_keeper::keep_after_close(app) {
         app.quit();
     }
+}
+
+/// Centers the X11 dialog on the output the window manager has focused.
+/// GTK centers it on the monitor under the pointer, which need not be the
+/// focused output, and i3's fake outputs are not monitors to GTK at all.
+/// The window manager is found as `ipc::connect_x11` does, so a session
+/// without `I3SOCK` is served too. Without an answer from the window
+/// manager GTK's placement stays.
+fn center_on_focused_output(window: &gtk::Window, wm_name: &str, size: (i32, i32)) {
+    let Ok(area) = crate::ipc::focused_workspace_rect_x11(wm_name) else {
+        return;
+    };
+    // The window manager counts device pixels; GTK places windows in
+    // scaled ones (GDK_SCALE).
+    let scale = window.scale_factor().max(1);
+    let center = (
+        (area.x + area.width / 2) / scale,
+        (area.y + area.height / 2) / scale,
+    );
+    window.set_position(gtk::WindowPosition::None);
+    window.move_(center.0 - size.0 / 2, center.1 - size.1 / 2);
+    // Styles and the size shortcuts change the size: stay centered.
+    let placed = Cell::new(None);
+    window.connect_size_allocate(move |window, allocation| {
+        let position = (
+            center.0 - allocation.width() / 2,
+            center.1 - allocation.height() / 2,
+        );
+        if placed.replace(Some(position)) != Some(position) {
+            window.move_(position.0, position.1);
+        }
+    });
 }
 
 pub fn grab_inputs(window: &gtk::Window) -> Option<gdk::Seat> {
